@@ -164,6 +164,8 @@ fn sauce_records_set_the_width_and_are_not_drawn() {
 
 #[test]
 fn oversized_and_empty_art_is_refused() {
+    // Short input that cannot hold a SAUCE record is art.
+    assert_eq!(rows(b"SAUCE00"), ["SAUCE00"]);
     let mut wide = b"x".to_vec();
     wide.extend(sauce(1, 1, 513, &[]));
     assert_eq!(
@@ -186,8 +188,6 @@ fn oversized_and_empty_art_is_refused() {
     for empty in [&b""[..], b"\r\n", b"\r\n\x1b[31m", b"\x1aart after the end"] {
         assert_eq!(decode(empty).unwrap_err(), "The file draws no characters");
     }
-    // Short input that cannot hold a SAUCE record is art.
-    assert_eq!(rows(b"SAUCE00"), ["SAUCE00"]);
 }
 
 #[test]
