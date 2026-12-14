@@ -32,13 +32,17 @@ mod git_graph;
 mod graph;
 mod grid;
 mod journey;
+mod kanban;
 mod markdown;
 mod mindmap;
+mod packet;
 mod pie;
 mod quadrant;
 mod sequence;
 mod state;
 mod timeline;
+mod treemap;
+mod treeview;
 mod xychart;
 pub use architecture::architecture;
 pub use block::block;
@@ -48,15 +52,19 @@ pub use flowchart::flowchart;
 pub use gantt::gantt;
 pub use git_graph::git_graph;
 pub use journey::journey;
+pub use kanban::kanban;
 #[doc(hidden)]
 pub use markdown::fenced_blocks;
 pub use markdown::render_markdown;
 pub use mindmap::mindmap;
+pub use packet::packet;
 pub use pie::pie;
 pub use quadrant::quadrant_chart;
 pub use sequence::sequence;
 pub use state::state_diagram;
 pub use timeline::timeline;
+pub use treemap::treemap;
+pub use treeview::tree_view;
 pub use xychart::xy_chart;
 
 /// Lay out Mermaid text as a [`flowchart`], [`sequence`], [`state_diagram`], [`class_diagram`],
@@ -186,8 +194,151 @@ pub(super) fn clip_lines(lines: &mut [String], max_width: Option<usize>) {
     }
 }
 
+pub(super) fn lines_to_frame(
+    mut lines: Vec<String>,
+    max_width: Option<usize>,
+    kind: &str,
+) -> Result<crate::Frame> {
+    clip_lines(&mut lines, max_width);
+    if lines.len() > crate::MAX_HEIGHT {
+        return Err(format!(
+            "The {kind} exceeds the {}-row limit",
+            crate::MAX_HEIGHT
+        ));
+    }
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let mut canvas = Canvas::new(width, lines.len())?;
+    for (y, line) in lines.iter().enumerate() {
+        let row = i32::try_from(y).map_err(|_| format!("{kind} row index overflow"))?;
+        canvas.text(0, row, line)?;
+    }
+    Ok(canvas.finish())
+}
+
+fn handle_block_or_acc(
+    trimmed: &str,
+    number: usize,
+    started: bool,
+    in_block: &mut bool,
+    block_line: &mut usize,
+) -> bool {
+    if *in_block {
+        if trimmed.contains('}') {
+            *in_block = false;
+        }
+        return true;
+    }
+    if trimmed.is_empty() || trimmed.starts_with("%%") {
+        return true;
+    }
+    if started && let Some(opens_block) = timeline::accessibility(trimmed) {
+        if opens_block && !trimmed.contains('}') {
+            *in_block = true;
+            *block_line = number;
+        }
+        return true;
+    }
+    false
+}
+
+pub(super) fn parse_kind_lines(
+    source: &str,
+    kind: &str,
+    headers: &[&str],
+    expand_tabs: bool,
+    mut on_body: impl FnMut(usize, usize, &str) -> Result<()>,
+) -> Result<()> {
+    if source.len() > crate::MAX_INPUT_BYTES {
+        return Err(format!("The {kind} exceeds the 16 MiB input limit"));
+    }
+    let mut started = false;
+    let mut in_block = false;
+    let mut block_line = 0;
+    mermaid_lines(source, |number, raw| {
+        let owned;
+        let line = if expand_tabs {
+            owned = raw.replace('\t', "  ");
+            owned.as_str()
+        } else {
+            raw
+        };
+        let trimmed = line.trim();
+        if handle_block_or_acc(trimmed, number, started, &mut in_block, &mut block_line) {
+            return Ok(());
+        }
+        if !started {
+            let head = trimmed.split("%%").next().unwrap_or("").trim();
+            if headers.contains(&head) {
+                started = true;
+                return Ok(());
+            }
+            return Err(format!("Line {number}: expected {}", headers.join(" or ")));
+        }
+        let indent = line.len() - line.trim_start().len();
+        on_body(number, indent, trimmed)
+    })?;
+    if !started {
+        return Err(format!("A {kind} starts with {}", headers.join(" or ")));
+    }
+    if in_block {
+        return Err(format!(
+            "The accDescr block opened on line {block_line} is not closed"
+        ));
+    }
+    Ok(())
+}
+
+pub(super) struct IndentTree<T> {
+    stack: Vec<(usize, T)>,
+    pub(super) roots: Vec<T>,
+}
+
+impl<T> Default for IndentTree<T> {
+    fn default() -> Self {
+        Self {
+            stack: Vec::new(),
+            roots: Vec::new(),
+        }
+    }
+}
+
+impl<T> IndentTree<T> {
+    pub(super) fn finish_above(&mut self, indent: usize, mut push_child: impl FnMut(&mut T, T)) {
+        while let Some(&(top_indent, _)) = self.stack.last() {
+            if top_indent < indent {
+                break;
+            }
+            let (_, node) = self.stack.pop().expect("checked non-empty");
+            if let Some((_, parent)) = self.stack.last_mut() {
+                push_child(parent, node);
+            } else {
+                self.roots.push(node);
+            }
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        indent: usize,
+        node: T,
+        number: usize,
+        kind: &str,
+        max_nesting: usize,
+        push_child: impl FnMut(&mut T, T),
+    ) -> Result<()> {
+        self.finish_above(indent, push_child);
+        if self.stack.len() >= max_nesting {
+            return Err(format!(
+                "Line {number}: {kind} nesting exceeds {max_nesting} levels"
+            ));
+        }
+        self.stack.push((indent, node));
+        Ok(())
+    }
+}
+
 pub(crate) fn mermaid_fitted(source: &str, max_width: Option<usize>) -> Result<crate::Frame> {
-    const KINDS: &str = "a Mermaid diagram starts with flowchart, graph, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, gantt, pie, gitGraph, timeline, journey, mindmap, block, architecture-beta, quadrantChart or xychart-beta";
+    const KINDS: &str = "a Mermaid diagram starts with flowchart, graph, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, gantt, pie, gitGraph, timeline, journey, mindmap, block, architecture-beta, quadrantChart, xychart-beta, kanban, treemap-beta, packet-beta or treeView-beta";
     if let Some(limit) = max_width {
         graph::check_max_width(limit)?;
     }
@@ -254,6 +405,10 @@ pub(crate) fn mermaid_fitted(source: &str, max_width: Option<usize>) -> Result<c
         Some("architecture-beta") => architecture::architecture_fitted(source, max_width),
         Some("quadrantChart") => quadrant::quadrant_fitted(source, max_width),
         Some("xychart-beta" | "xychart") => xychart::xychart_fitted(source, max_width),
+        Some("kanban") => kanban::kanban_fitted(source, max_width),
+        Some("treemap-beta" | "treemap") => treemap::treemap_fitted(source, max_width),
+        Some("packet-beta" | "packet") => packet::packet_fitted(source, max_width),
+        Some("treeView-beta" | "treeView") => treeview::tree_view_fitted(source, max_width),
         _ if timeline::header(line) => timeline::timeline_fitted(source, max_width),
         // Another diagram type is named as such; anything else gets the flowchart's own error.
         Some(word)
