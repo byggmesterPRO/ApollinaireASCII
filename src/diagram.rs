@@ -337,8 +337,49 @@ impl<T> IndentTree<T> {
     }
 }
 
+type Render = fn(&str, Option<usize>) -> Result<crate::Frame>;
+
+/// Each Mermaid diagram family [`mermaid`] reads: its name, a stable lowercase identifier that is
+/// its Mermaid keyword without a suffix, the first words that select it and its renderer. Text
+/// whose first word is none of these is read as a timeline if it is a timeline header, refused if
+/// that word is only ASCII letters, digits and hyphens, and otherwise read as a flowchart.
+#[rustfmt::skip]
+const FAMILIES: &[(&str, &[&str], Render)] = &[
+    ("flowchart", &["flowchart", "graph"], flowchart::flowchart_fitted),
+    ("sequence", &["sequenceDiagram"], sequence::sequence_fitted),
+    ("state", &["stateDiagram-v2", "stateDiagram"], state::state_diagram_fitted),
+    ("class", &["classDiagram"], class::class_diagram_fitted),
+    ("er", &["erDiagram"], er::er_diagram_fitted),
+    ("gantt", &["gantt"], gantt::gantt_fitted),
+    ("pie", &["pie"], pie::pie_fitted),
+    ("gitgraph", &["gitGraph", "gitGraph:"], git_graph::git_graph_fitted),
+    ("timeline", &["timeline"], timeline::timeline_fitted),
+    ("journey", &["journey"], journey::journey_fitted),
+    ("mindmap", &["mindmap"], mindmap::mindmap_fitted),
+    ("block", &["block", "block-beta"], block::block_fitted),
+    ("architecture", &["architecture-beta"], architecture::architecture_fitted),
+    ("quadrant", &["quadrantChart"], quadrant::quadrant_fitted),
+    ("xychart", &["xychart-beta", "xychart"], xychart::xychart_fitted),
+    ("kanban", &["kanban"], kanban::kanban_fitted),
+    ("treemap", &["treemap-beta", "treemap"], treemap::treemap_fitted),
+    ("packet", &["packet-beta", "packet"], packet::packet_fitted),
+    ("treeview", &["treeView-beta", "treeView"], treeview::tree_view_fitted),
+];
+
+/// The Mermaid diagram families [`mermaid`] reads, each with the first-statement keywords that
+/// select it.
+///
+/// ```
+/// use apollinaire_ascii::diagram::mermaid_families;
+/// assert!(mermaid_families().any(|(name, words)| name == "pie" && words == ["pie"]));
+/// ```
+pub fn mermaid_families() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    FAMILIES.iter().map(|&(name, words, _)| (name, words))
+}
+
+const KINDS: &str = "a Mermaid diagram starts with flowchart, graph, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, gantt, pie, gitGraph, timeline, journey, mindmap, block, architecture-beta, quadrantChart, xychart-beta, kanban, treemap-beta, packet-beta or treeView-beta";
+
 pub(crate) fn mermaid_fitted(source: &str, max_width: Option<usize>) -> Result<crate::Frame> {
-    const KINDS: &str = "a Mermaid diagram starts with flowchart, graph, sequenceDiagram, stateDiagram-v2, classDiagram, erDiagram, gantt, pie, gitGraph, timeline, journey, mindmap, block, architecture-beta, quadrantChart, xychart-beta, kanban, treemap-beta, packet-beta or treeView-beta";
     if let Some(limit) = max_width {
         graph::check_max_width(limit)?;
     }
@@ -390,35 +431,18 @@ pub(crate) fn mermaid_fitted(source: &str, max_width: Option<usize>) -> Result<c
     if timeline::comment(line) && after_comment.is_some_and(timeline::header) {
         return timeline::timeline_fitted(source, max_width);
     }
-    match line.split([' ', '\t', ';']).next() {
-        Some("sequenceDiagram") => sequence::sequence_fitted(source, max_width),
-        Some("stateDiagram-v2" | "stateDiagram") => state::state_diagram_fitted(source, max_width),
-        Some("classDiagram") => class::class_diagram_fitted(source, max_width),
-        Some("erDiagram") => er::er_diagram_fitted(source, max_width),
-        Some("gantt") => gantt::gantt_fitted(source, max_width),
-        Some("pie") => pie::pie_fitted(source, max_width),
-        Some("gitGraph" | "gitGraph:") => git_graph::git_graph_fitted(source, max_width),
-        Some("timeline") => timeline::timeline_fitted(source, max_width),
-        Some("journey") => journey::journey_fitted(source, max_width),
-        Some("mindmap") => mindmap::mindmap_fitted(source, max_width),
-        Some("block" | "block-beta") => block::block_fitted(source, max_width),
-        Some("architecture-beta") => architecture::architecture_fitted(source, max_width),
-        Some("quadrantChart") => quadrant::quadrant_fitted(source, max_width),
-        Some("xychart-beta" | "xychart") => xychart::xychart_fitted(source, max_width),
-        Some("kanban") => kanban::kanban_fitted(source, max_width),
-        Some("treemap-beta" | "treemap") => treemap::treemap_fitted(source, max_width),
-        Some("packet-beta" | "packet") => packet::packet_fitted(source, max_width),
-        Some("treeView-beta" | "treeView") => treeview::tree_view_fitted(source, max_width),
-        _ if timeline::header(line) => timeline::timeline_fitted(source, max_width),
-        // Another diagram type is named as such; anything else gets the flowchart's own error.
-        Some(word)
-            if word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && !matches!(word, "flowchart" | "graph") =>
-        {
-            Err(format!("Line {number}: {KINDS}"))
-        }
-        _ => flowchart::flowchart_fitted(source, max_width),
+    let word = line.split([' ', '\t', ';']).next().unwrap_or_default();
+    if let Some((_, _, render)) = FAMILIES.iter().find(|(_, words, _)| words.contains(&word)) {
+        return render(source, max_width);
     }
+    if timeline::header(line) {
+        return timeline::timeline_fitted(source, max_width);
+    }
+    // Another diagram type is named as such; anything else gets the flowchart's own error.
+    if word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(format!("Line {number}: {KINDS}"));
+    }
+    flowchart::flowchart_fitted(source, max_width)
 }
 
 /// Split a Mermaid line at each `;` outside double quotes and `#entity;` codes.

@@ -2317,3 +2317,73 @@ fn exit_codes_match_the_skill() {
     assert_eq!(drawn.status.code(), Some(0));
     assert!(!drawn.stdout.is_empty() && drawn.stderr.is_empty());
 }
+
+/// `diagram --capabilities` lists exactly the families the dispatcher reads, as JSON, and
+/// reads no input.
+#[test]
+fn diagram_capabilities_lists_the_dispatched_families_without_reading_input() {
+    use serde_json::Value;
+    let listed = Command::new(env!("CARGO_BIN_EXE_apollinaire"))
+        .args(["diagram", "--capabilities"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    assert!(listed.stderr.is_empty());
+    let json: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let keys = |value: &Value| {
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(keys(&json), ["families", "version"]);
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    // The public contract: each family's name and keywords, with a body that every keyword
+    // renders.
+    #[rustfmt::skip]
+    const EXPECTED: &[(&str, &[&str], &str)] = &[
+        ("flowchart", &["flowchart", "graph"], "  A --> B"),
+        ("sequence", &["sequenceDiagram"], "  A->>B: hi"),
+        ("state", &["stateDiagram-v2", "stateDiagram"], "  [*] --> Idle"),
+        ("class", &["classDiagram"], "  Animal <|-- Dog"),
+        ("er", &["erDiagram"], "  USER ||--o{ ORDER : places"),
+        ("gantt", &["gantt"], "  section Build\n  Design :a1, 2026-01-05, 3d"),
+        ("pie", &["pie"], "  \"Yes\" : 3"),
+        ("gitgraph", &["gitGraph", "gitGraph:"], "  commit"),
+        ("timeline", &["timeline"], "  2004 : Facebook"),
+        ("journey", &["journey"], "  section Morning\n  Make tea: 5: Me"),
+        ("mindmap", &["mindmap"], "  root"),
+        ("block", &["block", "block-beta"], "  a"),
+        ("architecture", &["architecture-beta"], "  service api[API]"),
+        ("quadrant", &["quadrantChart"], "  Item A: [0.2, 0.8]"),
+        ("xychart", &["xychart-beta", "xychart"], "  x-axis [A, B]\n  bar [10, 20]"),
+        ("kanban", &["kanban"], "  todo[Todo]\n    t1[Write tests]"),
+        ("treemap", &["treemap-beta", "treemap"], "\"Budget\"\n  \"Eng\": 60\n  \"Ops\": 40"),
+        ("packet", &["packet-beta", "packet"], "  0-15: \"Src\""),
+        ("treeview", &["treeView-beta", "treeView"], "  A\n  B"),
+    ];
+    let families = json["families"].as_array().unwrap();
+    assert_eq!(families.len(), EXPECTED.len());
+    for (family, (name, keywords, body)) in families.iter().zip(EXPECTED) {
+        assert_eq!(keys(family), ["keywords", "name"]);
+        assert_eq!(family["name"], *name);
+        assert_eq!(family["keywords"], serde_json::json!(keywords));
+        for keyword in *keywords {
+            let source = format!("{keyword}\n{body}\n");
+            let drawn = apollinaire_ascii::diagram::mermaid(&source);
+            assert!(drawn.is_ok(), "{source}: {drawn:?}");
+        }
+    }
+    // It takes no input, file or other option, before or after the subcommand.
+    for args in [
+        &["diagram", "--capabilities", "chart.mmd"][..],
+        &["diagram", "--capabilities", "--markdown"],
+        &["diagram", "--capabilities", "--format", "json"],
+        &["--format", "json", "diagram", "--capabilities"],
+    ] {
+        let refused = cli(args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert!(refused.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(cli(&["diagram"]).status.code(), Some(2));
+}
